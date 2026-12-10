@@ -93,17 +93,29 @@ def offline_file_paths(root):
     return paths
 
 
+def file_content_hash(path):
+    """Short sha256 of a file's bytes, for per-file offline sync (same size can still change)."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:16]
+
+
 def offline_files(root):
-    """[path, byte size] for every published game file, sorted by path."""
+    """[path, byte size, content hash] for every published game file, sorted by path."""
     root = Path(root)
-    entries = [[path.relative_to(root).as_posix(), path.stat().st_size] for path in offline_file_paths(root)]
+    entries = []
+    for path in offline_file_paths(root):
+        body_hash = file_content_hash(path)
+        entries.append([path.relative_to(root).as_posix(), path.stat().st_size, body_hash])
     return sorted(entries)
 
 
 def offline_manifest(root):
-    """JSON for offline-files.json: the files to keep for offline play and their total size."""
+    """JSON for offline-files.json: the files to keep for offline play, with sizes and content hashes."""
     files = offline_files(root)
-    manifest = {"files": files, "count": len(files), "bytes": sum(size for _, size in files)}
+    manifest = {"files": files, "count": len(files), "bytes": sum(size for _, size, *_ in files)}
     return json.dumps(manifest, separators=(",", ":"), ensure_ascii=False) + "\n"
 
 

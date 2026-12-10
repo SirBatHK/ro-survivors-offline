@@ -11,6 +11,9 @@
       button: "Download for offline",
       downloading: "Downloading… {pct}%",
       available: "Available offline",
+      update: "Update offline files",
+      updating: "Updating… {pct}%",
+      updateNote: "A game update is available. Only new or changed files will be downloaded; files you already have are kept.",
       title: "Download for offline",
       intro: "Save the whole game (maps, characters, sounds and music) on this device so you can play without an internet connection.",
       size: "Total size: {total}",
@@ -32,6 +35,9 @@
       button: "下載離線版",
       downloading: "下載中… {pct}%",
       available: "可離線遊玩",
+      update: "更新離線檔案",
+      updating: "更新中… {pct}%",
+      updateNote: "有遊戲更新。只會下載新增或變更的檔案，已儲存的檔案會保留。",
       title: "下載離線版",
       intro: "把整個遊戲（地圖、角色、音效和音樂）存到這部裝置，沒有網路也可以玩。",
       size: "總大小：{total}",
@@ -53,6 +59,9 @@
       button: "Descargar sin conexión",
       downloading: "Descargando… {pct}%",
       available: "Disponible sin conexión",
+      update: "Actualizar archivos sin conexión",
+      updating: "Actualizando… {pct}%",
+      updateNote: "Hay una actualización del juego. Solo se descargarán los archivos nuevos o cambiados; los que ya tienes se conservan.",
       title: "Descargar para jugar sin conexión",
       intro: "Guarda el juego completo (mapas, personajes, sonidos y música) en este dispositivo para jugar sin conexión a internet.",
       size: "Tamaño total: {total}",
@@ -74,6 +83,9 @@
       button: "Baixar para offline",
       downloading: "Baixando… {pct}%",
       available: "Disponível offline",
+      update: "Atualizar arquivos offline",
+      updating: "Atualizando… {pct}%",
+      updateNote: "Há uma atualização do jogo. Só serão baixados arquivos novos ou alterados; os que você já tem são mantidos.",
       title: "Baixar para jogar offline",
       intro: "Salve o jogo inteiro (mapas, personagens, sons e música) neste dispositivo para jogar sem conexão com a internet.",
       size: "Tamanho total: {total}",
@@ -95,6 +107,9 @@
       button: "オフライン用に保存",
       downloading: "ダウンロード中… {pct}%",
       available: "オフラインで利用可能",
+      update: "オフラインファイルを更新",
+      updating: "更新中… {pct}%",
+      updateNote: "ゲームの更新があります。新規または変更されたファイルだけをダウンロードし、保存済みのファイルはそのまま残します。",
       title: "オフライン用にダウンロード",
       intro: "ゲーム全体（マップ、キャラクター、効果音、音楽）をこの端末に保存して、インターネット接続なしで遊べます。",
       size: "合計サイズ：{total}",
@@ -256,9 +271,16 @@
   const cancelButton = $("#offline-dl-cancel");
   const closeButton = $("#offline-dl-close");
 
+  function needsUpdate() {
+    return status.state === "update"
+      || (status.totalFiles > 0 && status.doneFiles > 0 && status.doneFiles < status.totalFiles
+        && status.state !== "running" && status.state !== "done");
+  }
+
   function buttonLabel() {
-    if (status.state === "running") return t("downloading", { pct: percent() });
+    if (status.state === "running") return t(status.doneFiles > 0 ? "updating" : "downloading", { pct: percent() });
     if (isComplete()) return "✓ " + t("available");
+    if (needsUpdate()) return t("update");
     return t("button");
   }
 
@@ -285,6 +307,7 @@
     if (workerMissing) message = t("noWorker");
     else if (status.state === "running") message = t("running");
     else if (isComplete()) { message = t("done"); note.classList.add("ok"); }
+    else if (needsUpdate()) message = t("updateNote");
     else if (status.state === "cancelled") message = t("cancelled");
     else if (status.state === "error" && status.error === "quota") { message = t("quota"); note.classList.add("error"); }
     else if (status.state === "error" && status.error === "network") { message = t("network", { failed: status.failed }); note.classList.add("error"); }
@@ -294,7 +317,7 @@
 
     const running = status.state === "running";
     goButton.classList.toggle("hidden", running || isComplete());
-    goButton.textContent = status.doneBytes > 0 || status.state === "cancelled" || status.state === "error" ? t("resume") : t("start");
+    goButton.textContent = needsUpdate() ? t("update") : (status.doneBytes > 0 || status.state === "cancelled" || status.state === "error" ? t("resume") : t("start"));
     cancelButton.classList.toggle("hidden", !running);
     cancelButton.textContent = t("cancel");
     closeButton.textContent = t("close");

@@ -49,13 +49,38 @@ self.addEventListener('install', (e) => {
   e.waitUntil(precache());
 });
 
+// When SHELL/ASSETS version names change, copy unchanged entries from the previous
+// caches into the new ones before deleting the old caches. Without this, a one-byte
+// asset change renamed ro-assets-* and forced a full ~270 MB re-download.
+async function migrateVersionedCaches() {
+  const keep = new Set([SHELL, ASSETS, FONTS]);
+  const keys = await caches.keys();
+  const oldShell = keys.filter((k) => k.startsWith('ro-shell-') && k !== SHELL);
+  const oldAssets = keys.filter((k) => k.startsWith('ro-assets-') && k !== ASSETS);
+
+  async function carryOver(targetName, oldNames) {
+    if (!oldNames.length) return;
+    const target = await openCache(targetName);
+    if (!target) return;
+    for (const name of oldNames) {
+      const old = await openCache(name);
+      if (!old) continue;
+      for (const req of await old.keys()) {
+        const existing = await cached(target, req, { ignoreSearch: true, ignoreVary: true });
+        if (existing) continue;
+        const res = await cached(old, req);
+        if (res && res.status === 200) await target.put(req, res).catch(() => {});
+      }
+    }
+  }
+
+  await carryOver(SHELL, oldShell);
+  await carryOver(ASSETS, oldAssets);
+  await Promise.all(keys.filter((k) => k.startsWith('ro-') && !keep.has(k)).map((k) => caches.delete(k)));
+}
+
 self.addEventListener('activate', (e) => {
-  const keep = [SHELL, ASSETS, FONTS];
-  e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('ro-') && !keep.includes(k)).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+  e.waitUntil(migrateVersionedCaches().then(() => self.clients.claim()));
 });
 
 // precarga desde la plaza (prefetch.ts): la página manda los archivos de los mapas de sus stages y aquí se bajan y
@@ -85,8 +110,9 @@ async function warm(gen, urls) {
 // offline-files.json (la lista de todos los archivos publicados, generada al servir o publicar, como este worker) y se
 // guardan los que falten en las cachés de siempre: assets/ en ASSETS y el resto en SHELL, donde los busca el fetch de
 // abajo. Se hace aquí y no en la página porque en el iPhone la memoria de la página es la que cierra Safari, y sigue
-// mientras el worker viva aunque se cierre la página. Al volver a pedirlo se saltan los archivos ya guardados (con el
-// mismo tamaño), así que se puede reanudar tras cortar o cancelar.
+// mientras el worker viva aunque se cierre la página. Al volver a pedirlo se saltan los archivos ya guardados (misma ruta y
+// mismo hash de contenido), así que se puede reanudar tras cortar o cancelar, y un
+// despliegue solo baja lo que cambió.
 const OFFLINE_LIST = 'offline-files.json';
 const OFFLINE_CONCURRENCY = 4;
 let offlineJob = null;
@@ -127,7 +153,9 @@ async function offlineList() {
     if (offlineListCache) return offlineListCache;
     throw new Error('list');
   }
-  offlineListCache = data.files.filter((entry) => Array.isArray(entry) && safeListPath(entry[0]) && Number.isFinite(entry[1]) && entry[1] >= 0);
+  offlineListCache = data.files
+    .filter((entry) => Array.isArray(entry) && safeListPath(entry[0]) && Number.isFinite(entry[1]) && entry[1] >= 0)
+    .map((entry) => [entry[0], entry[1], typeof entry[2] === 'string' && entry[2] ? entry[2] : null]);
   return offlineListCache;
 }
 
@@ -136,9 +164,11 @@ function headerSize(res) {
   return length !== null && /^\d+$/.test(length) ? Number(length) : null;
 }
 
-// lo guardado en SHELL y ASSETS, por ruta relativa: tamaño (null si la respuesta no dice su largo)
-async function cachedSizes() {
-  const sizes = new Map();
+const HASH_HEADER = 'x-ro-hash';
+
+// lo guardado en SHELL y ASSETS, por ruta relativa: { size, hash } (hash null si la respuesta no lo tiene)
+async function cachedEntries() {
+  const entries = new Map();
   for (const name of [SHELL, ASSETS]) {
     const cache = await openCache(name);
     if (!cache) continue;
@@ -149,25 +179,51 @@ async function cachedSizes() {
       if (!res || res.status !== 200) continue;
       let size = headerSize(res);
       if (size === null) size = (await res.clone().blob()).size;
-      const previous = sizes.get(path);
-      if (previous === undefined || size > previous) sizes.set(path, size);
+      const hash = res.headers.get(HASH_HEADER);
+      const previous = entries.get(path);
+      if (previous === undefined || size > previous.size) entries.set(path, { size, hash: hash || null });
     }
   }
-  return sizes;
+  return entries;
 }
 
-const isCachedEntry = (sizes, path, size) => sizes.has(path) && sizes.get(path) === size;
+// Prefer per-file content hash; fall back to byte size for entries saved before hashes existed.
+const isCachedEntry = (entries, path, size, hash) => {
+  const hit = entries.get(path);
+  if (!hit) return false;
+  if (hash) {
+    if (hit.hash) return hit.hash === hash;
+    return hit.size === size;
+  }
+  return hit.size === size;
+};
 
-function offlineSummary(files, sizes) {
+function offlineSummary(files, entries) {
   let doneBytes = 0, doneFiles = 0, totalBytes = 0;
-  for (const [path, size] of files) {
+  for (const [path, size, hash] of files) {
     totalBytes += size;
-    if (isCachedEntry(sizes, path, size)) {
+    if (isCachedEntry(entries, path, size, hash)) {
       doneFiles++;
       doneBytes += size;
     }
   }
   return { doneBytes, totalBytes, doneFiles, totalFiles: files.length };
+}
+
+// Drop cached paths that are no longer published (keeps storage tidy after removals).
+async function pruneRemovedOfflineFiles(files) {
+  const keep = new Set(files.map(([path]) => path));
+  for (const name of [SHELL, ASSETS]) {
+    const cache = await openCache(name);
+    if (!cache) continue;
+    for (const req of await cache.keys()) {
+      const path = relativePath(req.url);
+      if (path === null || keep.has(path)) continue;
+      // Keep the shell precache navigation document and anything outside the offline list's care.
+      if (path === 'index.html' || path === OFFLINE_LIST) continue;
+      await cache.delete(req).catch(() => {});
+    }
+  }
 }
 
 async function broadcastOffline() {
@@ -187,10 +243,12 @@ async function refreshOfflineStatus() {
   if (offlineJob) return offlineState;
   try {
     const files = await offlineList();
-    const summary = offlineSummary(files, await cachedSizes());
+    await pruneRemovedOfflineFiles(files);
+    const summary = offlineSummary(files, await cachedEntries());
     const complete = summary.totalFiles > 0 && summary.doneFiles === summary.totalFiles;
     let state = 'idle';
     if (complete) state = 'done';
+    else if (summary.doneFiles > 0 && summary.doneFiles < summary.totalFiles) state = 'update';
     else if (offlineState.state === 'cancelled' || offlineState.state === 'error') state = offlineState.state;
     offlineState = { ...offlineState, ...summary, state, error: state === 'error' ? offlineState.error : null };
   } catch {
@@ -201,7 +259,7 @@ async function refreshOfflineStatus() {
 
 const isQuotaError = (err) => !!err && (err.name === 'QuotaExceededError' || err.code === 22 || /quota/i.test(String(err.message || '')));
 
-async function downloadOne(job, path, size) {
+async function downloadOne(job, path, size, hash) {
   const url = scopeUrl(path);
   const cache = await openCache(cacheForPath(path));
   if (!cache) throw new Error('cache');
@@ -218,8 +276,9 @@ async function downloadOne(job, path, size) {
     try {
       const res = await fetch(net, { cache: 'reload', signal: job.abort.signal });
       if (!res.ok || res.status !== 200) throw new Error(path + ': ' + res.status);
-      // se cuenta mientras llega (leyendo una copia) y se guarda entero, con su largo para reconocerlo luego
+      // se cuenta mientras llega (leyendo una copia) y se guarda entero, con su largo y hash para reconocerlo luego
       const headers = new Headers(res.headers);
+      if (hash) headers.set(HASH_HEADER, hash);
       let body = res.body;
       if (body && typeof body.tee === 'function') {
         const [counted, kept] = body.tee();
@@ -267,19 +326,20 @@ async function downloadOne(job, path, size) {
 async function runOfflineDownload(job) {
   try {
     const files = await offlineList();
-    const sizes = await cachedSizes();
-    offlineState = { state: 'running', ...offlineSummary(files, sizes), failed: 0, error: null };
+    await pruneRemovedOfflineFiles(files);
+    const entries = await cachedEntries();
+    offlineState = { state: 'running', ...offlineSummary(files, entries), failed: 0, error: null };
     reportOffline(true);
-    const pending = files.filter(([path, size]) => !isCachedEntry(sizes, path, size));
+    const pending = files.filter(([path, size, hash]) => !isCachedEntry(entries, path, size, hash));
     let next = 0;
     const worker = async () => {
       for (;;) {
         if (job.cancelled || job.stopped) return;
         const index = next++;
         if (index >= pending.length) return;
-        const [path, size] = pending[index];
+        const [path, size, hash] = pending[index];
         try {
-          const result = await downloadOne(job, path, size);
+          const result = await downloadOne(job, path, size, hash);
           if (result === 'cancelled') return;
           offlineState.doneFiles++;
           offlineState.doneBytes += size;
@@ -296,7 +356,7 @@ async function runOfflineDownload(job) {
     };
     await Promise.all(Array.from({ length: OFFLINE_CONCURRENCY }, worker));
     if (offlineJob !== job) return;
-    const summary = offlineSummary(files, await cachedSizes());
+    const summary = offlineSummary(files, await cachedEntries());
     let state = 'done';
     let error = null;
     if (job.cancelled) state = 'cancelled';
