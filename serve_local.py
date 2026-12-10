@@ -21,6 +21,8 @@ DEFAULT_PORT = 8765
 GAME_ROOT = Path(__file__).resolve().parent / "ro-survivors-frontend-2026-12-02"
 PRECACHE_SCRIPT = Path(__file__).resolve().parent / "scripts" / "precache.py"
 HEALTH_PATH = "/__offline__/health"
+OFFLINE_LIST = "offline-files.json"
+OFFLINE_LIST_PATH = "/" + OFFLINE_LIST
 SERVER_ID = ("ro-survivors-offline-v1:" + sha256(str(GAME_ROOT).encode("utf-8")).hexdigest()).encode("ascii")
 CSP = (
     "default-src 'self'; "
@@ -59,6 +61,30 @@ class ServiceWorker:
             signature = self.precache.inputs_signature(self.root)
             if signature != self.signature:
                 self.body = self.precache.render(self.root).encode("utf-8")
+                self.signature = signature
+            return self.body
+
+
+class OfflineFileList:
+    """offline-files.json (the "Download for offline" list), generated from the game folder on request."""
+
+    def __init__(self, precache, root):
+        self.precache = precache
+        self.root = root
+        self.lock = Lock()
+        self.signature = None
+        self.body = None
+
+    def get(self):
+        with self.lock:
+            # Cheap: sizes and modification times, no hashing.
+            signature = []
+            for path in self.precache.offline_file_paths(self.root):
+                stat = path.stat()
+                signature.append((path.relative_to(self.root).as_posix(), stat.st_size, stat.st_mtime_ns))
+            signature = tuple(signature)
+            if signature != self.signature:
+                self.body = self.precache.offline_manifest(self.root).encode("utf-8")
                 self.signature = signature
             return self.body
 
@@ -104,6 +130,21 @@ class OfflineHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self):
+        if self.path.split("?", 1)[0] == OFFLINE_LIST_PATH:
+            try:
+                payload = self.server.offline_files.get()
+            except (ValueError, OSError) as error:
+                self.log_error("Cannot generate offline-files.json: %s", error)
+                self.send_error(500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            return
         if self.path.split("?", 1)[0] == "/sw.js":
             try:
                 payload = self.server.service_worker.get()
@@ -199,6 +240,7 @@ def main():
         server.rooms_origin = rooms_origin
         server.party_server_url = args.party_server
         server.service_worker = service_worker
+        server.offline_files = OfflineFileList(service_worker.precache, GAME_ROOT)
     except OSError as error:
         url = f"http://{HOST}:{args.port}/"
         if error.errno == errno.EADDRINUSE and is_running_here(args.port):

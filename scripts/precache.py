@@ -6,6 +6,7 @@ conflicted there. The real values are now computed whenever the game is served:
 by serve_local.py on request, and by scripts/stage-pages.mjs when publishing.
 
     python3 scripts/precache.py --root DIR   # print DIR/sw.js with its values filled in
+    python3 scripts/precache.py --root DIR --offline-files   # print the "Download for offline" file list
 """
 
 import argparse
@@ -24,6 +25,13 @@ TOKENS = (SHELL_TOKEN, ASSETS_TOKEN, PRECACHE_TOKEN, RELEASE_TOKEN)
 
 # Top-level files that are not part of the game page's offline shell.
 NOT_SHELL = {"sw.js", "status.json"}
+
+# The list behind the "Download for offline" button (offline-files.json): every published game file
+# except the worker itself and the list itself, both of which the browser fetches from the network.
+OFFLINE_LIST = "offline-files.json"
+NOT_OFFLINE = {"sw.js", OFFLINE_LIST}
+# Not published (scripts/stage-pages.mjs skips the top-level backup folder).
+NOT_PUBLISHED_DIRECTORIES = {"backup-info"}
 
 
 class TemplateError(ValueError):
@@ -67,6 +75,36 @@ def asset_identity(folder):
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
     return digest.hexdigest()[:12]
+
+
+def offline_file_paths(root):
+    """Every published game file (absolute paths), for the "Download for offline" list."""
+    root = Path(root)
+    paths = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        parts = path.relative_to(root).parts
+        if parts[0] in NOT_PUBLISHED_DIRECTORIES or any(part.startswith(".") for part in parts):
+            continue
+        if "/".join(parts) in NOT_OFFLINE:
+            continue
+        paths.append(path)
+    return paths
+
+
+def offline_files(root):
+    """[path, byte size] for every published game file, sorted by path."""
+    root = Path(root)
+    entries = [[path.relative_to(root).as_posix(), path.stat().st_size] for path in offline_file_paths(root)]
+    return sorted(entries)
+
+
+def offline_manifest(root):
+    """JSON for offline-files.json: the files to keep for offline play and their total size."""
+    files = offline_files(root)
+    manifest = {"files": files, "count": len(files), "bytes": sum(size for _, size in files)}
+    return json.dumps(manifest, separators=(",", ":"), ensure_ascii=False) + "\n"
 
 
 def release_version(root):
@@ -120,11 +158,12 @@ def inputs_signature(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, required=True, help="game folder that holds sw.js")
+    parser.add_argument("--offline-files", action="store_true", help="print offline-files.json instead of sw.js")
     args = parser.parse_args()
     try:
-        sys.stdout.write(render(args.root))
+        sys.stdout.write(offline_manifest(args.root) if args.offline_files else render(args.root))
     except (TemplateError, OSError) as error:
-        print(f"Cannot generate sw.js: {error}", file=sys.stderr)
+        print(f"Cannot generate {'offline-files.json' if args.offline_files else 'sw.js'}: {error}", file=sys.stderr)
         return 1
     return 0
 

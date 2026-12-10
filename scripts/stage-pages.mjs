@@ -24,12 +24,24 @@ export function stagePages(destination,{root=process.cwd()}={}){
   });
   // sw.js in git keeps placeholders; its cache versions come from the files actually published.
   writeFileSync(join(destination,"sw.js"),renderWorker(destination));
+  // The "Download for offline" list is generated from the files actually published, like sw.js.
+  writeFileSync(join(destination,OFFLINE_LIST),renderOfflineFiles(destination));
   return destination;
 }
 
+const OFFLINE_LIST="offline-files.json";
+
 export function renderWorker(gameRoot){
+  return runPrecache(gameRoot,[]);
+}
+
+export function renderOfflineFiles(gameRoot){
+  return runPrecache(gameRoot,["--offline-files"]);
+}
+
+function runPrecache(gameRoot,args){
   const script=fileURLToPath(new URL("./precache.py",import.meta.url));
-  return execFileSync("python3",[script,"--root",gameRoot],{encoding:"utf8",maxBuffer:16*1024*1024});
+  return execFileSync("python3",[script,"--root",gameRoot,...args],{encoding:"utf8",maxBuffer:16*1024*1024});
 }
 
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)){

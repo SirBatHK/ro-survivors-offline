@@ -148,7 +148,8 @@ test("the staged site holds exactly the files the content fingerprint covers",()
       if(entry.isDirectory())walk(join(folder,entry.name),`${path}/`);else files.push(path);
     }};
     walk(staged);
-    assert.deepEqual(files.sort(),[".nojekyll","assets/sprite.png","index.html","nested/backup-info/kept.txt","start.html","sw.js"]);
+    assert.deepEqual(files.sort(),[".nojekyll","assets/sprite.png","index.html","nested/backup-info/kept.txt","offline-files.json","start.html","sw.js"]);
+    assert.deepEqual(JSON.parse(readFileSync(join(staged,"offline-files.json"),"utf8")),{files:[["assets/sprite.png",17],["index.html",10],["nested/backup-info/kept.txt",27]],count:3,bytes:54});
     assert.equal(readlinkSync(join(staged,"start.html")),"index.html");
     // Only the published copy gets cache versions; the source keeps its placeholders.
     const worker=readFileSync(join(staged,"sw.js"),"utf8");

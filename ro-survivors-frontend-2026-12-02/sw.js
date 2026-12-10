@@ -81,11 +81,335 @@ async function warm(gen, urls) {
   }
 }
 
+// «Descargar para jugar sin conexión» (standalone-offline-download.js): la página pide 'offline-start' y aquí se baja
+// offline-files.json (la lista de todos los archivos publicados, generada al servir o publicar, como este worker) y se
+// guardan los que falten en las cachés de siempre: assets/ en ASSETS y el resto en SHELL, donde los busca el fetch de
+// abajo. Se hace aquí y no en la página porque en el iPhone la memoria de la página es la que cierra Safari, y sigue
+// mientras el worker viva aunque se cierre la página. Al volver a pedirlo se saltan los archivos ya guardados (con el
+// mismo tamaño), así que se puede reanudar tras cortar o cancelar.
+const OFFLINE_LIST = 'offline-files.json';
+const OFFLINE_CONCURRENCY = 4;
+let offlineJob = null;
+let offlineState = { state: 'idle', doneBytes: 0, totalBytes: 0, doneFiles: 0, totalFiles: 0, failed: 0, error: null };
+
+const scopeUrl = (path) => new URL(path, SCOPE).href;
+const relativePath = (href) => {
+  const url = new URL(href);
+  return url.pathname.startsWith(SCOPE.pathname) ? decodeURIComponent(url.pathname.slice(SCOPE.pathname.length)) : null;
+};
+const cacheForPath = (path) => (path.startsWith('assets/') ? ASSETS : SHELL);
+
+function safeListPath(path) {
+  return typeof path === 'string' && path.length > 0 && !path.startsWith('/') && !/^[a-z]+:/i.test(path)
+    && !path.split('/').some((part) => part === '..' || part === '.' || part === '');
+}
+
+// la lista, de la red (y se guarda); sin red, la última guardada
+let offlineListCache = null;
+async function offlineList() {
+  const url = scopeUrl(OFFLINE_LIST);
+  let data = null;
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    if (res.ok) {
+      const copy = res.clone();
+      data = await res.json();
+      store(await openCache(SHELL), url, copy);
+    }
+  } catch {
+    // sin red
+  }
+  if (!data) {
+    const hit = await cached(await openCache(SHELL), url, { ignoreSearch: true, ignoreVary: true });
+    if (hit) data = await hit.json().catch(() => null);
+  }
+  if (!data || !Array.isArray(data.files)) {
+    if (offlineListCache) return offlineListCache;
+    throw new Error('list');
+  }
+  offlineListCache = data.files.filter((entry) => Array.isArray(entry) && safeListPath(entry[0]) && Number.isFinite(entry[1]) && entry[1] >= 0);
+  return offlineListCache;
+}
+
+function headerSize(res) {
+  const length = res.headers.get('content-length');
+  return length !== null && /^\d+$/.test(length) ? Number(length) : null;
+}
+
+// lo guardado en SHELL y ASSETS, por ruta relativa: tamaño (null si la respuesta no dice su largo)
+async function cachedSizes() {
+  const sizes = new Map();
+  for (const name of [SHELL, ASSETS]) {
+    const cache = await openCache(name);
+    if (!cache) continue;
+    for (const req of await cache.keys()) {
+      const path = relativePath(req.url);
+      if (path === null) continue;
+      const res = await cache.match(req).catch(() => undefined);
+      if (!res || res.status !== 200) continue;
+      let size = headerSize(res);
+      if (size === null) size = (await res.clone().blob()).size;
+      const previous = sizes.get(path);
+      if (previous === undefined || size > previous) sizes.set(path, size);
+    }
+  }
+  return sizes;
+}
+
+const isCachedEntry = (sizes, path, size) => sizes.has(path) && sizes.get(path) === size;
+
+function offlineSummary(files, sizes) {
+  let doneBytes = 0, doneFiles = 0, totalBytes = 0;
+  for (const [path, size] of files) {
+    totalBytes += size;
+    if (isCachedEntry(sizes, path, size)) {
+      doneFiles++;
+      doneBytes += size;
+    }
+  }
+  return { doneBytes, totalBytes, doneFiles, totalFiles: files.length };
+}
+
+async function broadcastOffline() {
+  const message = { t: 'offline-status', ...offlineStateForPage() };
+  for (const c of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) c.postMessage(message);
+}
+
+let offlineLastReport = 0;
+function reportOffline(force) {
+  const now = Date.now();
+  if (!force && now - offlineLastReport < 250) return;
+  offlineLastReport = now;
+  void broadcastOffline();
+}
+
+async function refreshOfflineStatus() {
+  if (offlineJob) return offlineState;
+  try {
+    const files = await offlineList();
+    const summary = offlineSummary(files, await cachedSizes());
+    const complete = summary.totalFiles > 0 && summary.doneFiles === summary.totalFiles;
+    let state = 'idle';
+    if (complete) state = 'done';
+    else if (offlineState.state === 'cancelled' || offlineState.state === 'error') state = offlineState.state;
+    offlineState = { ...offlineState, ...summary, state, error: state === 'error' ? offlineState.error : null };
+  } catch {
+    offlineState = { ...offlineState, state: 'error', error: 'list' };
+  }
+  return offlineState;
+}
+
+const isQuotaError = (err) => !!err && (err.name === 'QuotaExceededError' || err.code === 22 || /quota/i.test(String(err.message || '')));
+
+async function downloadOne(job, path, size) {
+  const url = scopeUrl(path);
+  const cache = await openCache(cacheForPath(path));
+  if (!cache) throw new Error('cache');
+  let net = url;
+  if (path.startsWith('assets/')) {
+    const u = new URL(url);
+    u.searchParams.set('v', ASSETS);
+    net = u.href;
+  }
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (job.cancelled) return 'cancelled';
+    let counter = null;
+    try {
+      const res = await fetch(net, { cache: 'reload', signal: job.abort.signal });
+      if (!res.ok || res.status !== 200) throw new Error(path + ': ' + res.status);
+      // se cuenta mientras llega (leyendo una copia) y se guarda entero, con su largo para reconocerlo luego
+      const headers = new Headers(res.headers);
+      let body = res.body;
+      if (body && typeof body.tee === 'function') {
+        const [counted, kept] = body.tee();
+        body = kept;
+        counter = (async () => {
+          const reader = counted.getReader();
+          let bytes = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (!job.cancelled) job.partial.set(path, Math.min(bytes, size || bytes));
+            reportOffline(false);
+          }
+          return bytes;
+        })();
+        counter.catch(() => {});
+      }
+      let toStore = new Response(body, { status: 200, statusText: res.statusText, headers });
+      if (!headers.has('content-length')) {
+        // sin largo en la respuesta: se lee entero para guardarlo con su Content-Length
+        const buffer = await toStore.arrayBuffer();
+        headers.set('content-length', String(buffer.byteLength));
+        toStore = new Response(buffer, { status: 200, statusText: res.statusText, headers });
+      }
+      try {
+        await cache.put(url, toStore);
+      } catch (err) {
+        if (isQuotaError(err)) err.quota = true;
+        throw err;
+      }
+      if (counter) await counter.catch(() => {});
+      return 'saved';
+    } catch (err) {
+      if (job.cancelled) return 'cancelled';
+      if (err && err.quota) throw err;
+      lastError = err;
+    } finally {
+      job.partial.delete(path);
+    }
+  }
+  throw lastError || new Error(path);
+}
+
+async function runOfflineDownload(job) {
+  try {
+    const files = await offlineList();
+    const sizes = await cachedSizes();
+    offlineState = { state: 'running', ...offlineSummary(files, sizes), failed: 0, error: null };
+    reportOffline(true);
+    const pending = files.filter(([path, size]) => !isCachedEntry(sizes, path, size));
+    let next = 0;
+    const worker = async () => {
+      for (;;) {
+        if (job.cancelled || job.stopped) return;
+        const index = next++;
+        if (index >= pending.length) return;
+        const [path, size] = pending[index];
+        try {
+          const result = await downloadOne(job, path, size);
+          if (result === 'cancelled') return;
+          offlineState.doneFiles++;
+          offlineState.doneBytes += size;
+        } catch (err) {
+          if (isQuotaError(err)) {
+            job.stopped = true;
+            job.error = 'quota';
+            return;
+          }
+          job.failed++;
+        }
+        reportOffline(false);
+      }
+    };
+    await Promise.all(Array.from({ length: OFFLINE_CONCURRENCY }, worker));
+    if (offlineJob !== job) return;
+    const summary = offlineSummary(files, await cachedSizes());
+    let state = 'done';
+    let error = null;
+    if (job.cancelled) state = 'cancelled';
+    else if (job.error === 'quota') { state = 'error'; error = 'quota'; }
+    else if (summary.doneFiles < summary.totalFiles) { state = 'error'; error = 'network'; }
+    offlineState = { state, ...summary, failed: job.failed, error };
+  } catch {
+    offlineState = { ...offlineState, state: 'error', error: 'list' };
+  } finally {
+    if (offlineJob === job) offlineJob = null;
+    reportOffline(true);
+  }
+}
+
+function startOfflineDownload() {
+  if (offlineJob) return offlineJob.promise;
+  const job = { abort: new AbortController(), cancelled: false, stopped: false, failed: 0, error: null, partial: new Map() };
+  offlineJob = job;
+  offlineState = { ...offlineState, state: 'running', error: null };
+  job.promise = runOfflineDownload(job);
+  return job.promise;
+}
+
+function cancelOfflineDownload() {
+  if (!offlineJob) return;
+  offlineJob.cancelled = true;
+  offlineJob.abort.abort();
+}
+
+// lo que lleva bajado de los archivos a medias, sumado a lo terminado, solo para enseñarlo
+function offlineStateForPage() {
+  let partial = 0;
+  if (offlineJob) for (const bytes of offlineJob.partial.values()) partial += bytes;
+  const doneBytes = offlineState.totalBytes ? Math.min(offlineState.totalBytes, offlineState.doneBytes + partial) : offlineState.doneBytes + partial;
+  return { ...offlineState, doneBytes };
+}
+
+// peticiones por trozos (Range), como las de <audio> para la música: si está guardado el archivo entero, se sirve el
+// trozo desde la caché (206); si no, a la red como antes
+function parseRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec((header || '').trim());
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  let start, end;
+  if (m[1] === '') {
+    const suffix = Number(m[2]);
+    if (!(suffix > 0)) return { unsatisfiable: true };
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === '' ? size - 1 : Number(m[2]);
+    if (start >= size) return { unsatisfiable: true };
+    if (end >= size) end = size - 1;
+    if (end < start) return null;
+  }
+  return { start, end };
+}
+
+async function cachedAnywhere(req) {
+  const url = new URL(req.url);
+  url.search = '';
+  for (const name of [ASSETS, SHELL]) {
+    const cache = await openCache(name);
+    const hit = await cached(cache, url.href, { ignoreSearch: true, ignoreVary: true });
+    if (hit && hit.status === 200) return hit;
+  }
+  return undefined;
+}
+
+async function rangeFromCache(req) {
+  const header = req.headers.get('range');
+  // varios trozos a la vez (multipart) o If-Range: a la red
+  if (!header || header.includes(',') || req.headers.has('if-range')) return fetch(req);
+  const hit = await cachedAnywhere(req);
+  if (!hit) return fetch(req);
+  const buffer = await hit.arrayBuffer();
+  const size = buffer.byteLength;
+  const range = parseRange(header, size);
+  if (!range) return fetch(req);
+  const headers = new Headers();
+  const type = hit.headers.get('content-type');
+  if (type) headers.set('Content-Type', type);
+  headers.set('Accept-Ranges', 'bytes');
+  if (range.unsatisfiable) {
+    headers.set('Content-Range', 'bytes */' + size);
+    headers.set('Content-Length', '0');
+    return new Response(null, { status: 416, statusText: 'Range Not Satisfiable', headers });
+  }
+  const body = buffer.slice(range.start, range.end + 1);
+  headers.set('Content-Range', 'bytes ' + range.start + '-' + range.end + '/' + size);
+  headers.set('Content-Length', String(body.byteLength));
+  return new Response(body, { status: 206, statusText: 'Partial Content', headers });
+}
+
 // la página manda 'skip-waiting' cuando el jugador acepta la versión nueva
 self.addEventListener('message', (e) => {
   const d = e.data;
   if (d === 'skip-waiting') self.skipWaiting();
   else if (d && d.t === 'release?') e.ports[0]?.postMessage({ t: 'release', release: RELEASE });
+  else if (d && (d.t === 'offline-start' || d.t === 'offline-cancel' || d.t === 'offline-status?')) {
+    const reply = async () => {
+      let running = null;
+      if (d.t === 'offline-start') running = startOfflineDownload();
+      if (d.t === 'offline-cancel') cancelOfflineDownload();
+      if (!offlineJob) await refreshOfflineStatus();
+      const message = { t: 'offline-status', ...offlineStateForPage() };
+      if (e.ports && e.ports[0]) e.ports[0].postMessage(message);
+      else e.source?.postMessage(message);
+      // mantiene vivo el worker mientras dura la descarga (hasta que el navegador lo pare)
+      if (running) await running;
+    };
+    e.waitUntil(reply());
+  }
   else if (d && (d.t === 'warm' || d.t === 'warm-stop')) {
     warmGen++;
     warmAbort?.abort();
@@ -146,9 +470,14 @@ async function staleWhileRevalidate(req, cacheName) {
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  // la música va por <audio>, que pide trozos (Range): esa la sirve la red tal cual
-  if (req.method !== 'GET' || req.headers.has('range')) return;
+  if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  // la música va por <audio>, que pide trozos (Range): si el archivo entero está guardado se sirve el trozo desde la
+  // caché (así suena sin conexión); si no, la sirve la red tal cual
+  if (req.headers.has('range')) {
+    if (url.origin === SCOPE.origin && url.pathname.startsWith(SCOPE.pathname)) e.respondWith(rangeFromCache(req));
+    return;
+  }
 
   if (url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
     e.respondWith(staleWhileRevalidate(req, FONTS));
