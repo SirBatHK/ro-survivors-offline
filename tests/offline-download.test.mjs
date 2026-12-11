@@ -70,17 +70,19 @@ async function worker({network=async()=>new Response("network",{status:200})}={}
   const stores=new Map();
   const caches={
     async open(name){if(!stores.has(name))stores.set(name,new FakeCache());return stores.get(name);},
+    async has(name){return stores.has(name);},
     async keys(){return [...stores.keys()];},
     async delete(name){return stores.delete(name);},
     async match(req,opts={}){for(const cache of stores.values()){const hit=await cache.match(req,opts);if(hit)return hit;}return undefined;},
   };
   const self={
-    registration:{scope:"https://example.test/games/ro/"},
+    registration:{scope:"https://example.test/games/ro/",active:{state:"activated"}},
     addEventListener:(name,callback)=>listeners.set(name,callback),
     clients:{matchAll:async()=>[],claim:async()=>{}},
   };
   const source=readFileSync(SW,"utf8")
-    .replace("ro-shell-__SHELL__","ro-shell-test").replace("ro-assets-__ASSETS__","ro-assets-test")
+    .replace("ro-shell-__SHELL__","ro-shell")
+    .replace("ro-assets-__ASSETS__","ro-assets")
     .replace("atob('__PRECACHE__')","atob('"+Buffer.from("[]").toString("base64")+"')").replace("'__RELEASE__'","'1.0.0'");
   const context=vm.createContext({self,caches,fetch:network,Request,Response,Headers,URL,AbortController,TextEncoder,TextDecoder,console,setTimeout,clearTimeout,atob});
   vm.runInContext(source,context);
@@ -98,7 +100,7 @@ const MUSIC="0123456789abcdefghijklmnopqrstuvwxyz";
 test("a Range request for a cached music file is answered with 206 from the cache",async()=>{
   let networkCalls=0;
   const w=await worker({network:async()=>{networkCalls++;return new Response("network");}});
-  const assets=await w.caches.open("ro-assets-test");
+  const assets=await w.caches.open("ro-assets");
   await assets.put("https://example.test/games/ro/assets/bgm/title.mp3",new Response(MUSIC,{headers:{"content-type":"audio/mpeg"}}));
 
   const first=await w.dispatch("https://example.test/games/ro/assets/bgm/title.mp3",{range:"bytes=0-1"});
@@ -141,7 +143,7 @@ test("a Range request for a file that is not cached goes to the network as befor
 
 test("requests without Range keep the cache-first behaviour for assets",async()=>{
   const w=await worker({network:async()=>new Response("network")});
-  const assets=await w.caches.open("ro-assets-test");
+  const assets=await w.caches.open("ro-assets");
   await assets.put("https://example.test/games/ro/assets/bgm/title.mp3",new Response(MUSIC,{headers:{"content-type":"audio/mpeg"}}));
   const res=await w.dispatch("https://example.test/games/ro/assets/bgm/title.mp3");
   assert.equal(res.status,200);
@@ -162,7 +164,7 @@ test("the offline download saves every listed file into the shell or assets cach
     if(path in files)return new Response(files[path],{headers:{"content-length":String(files[path].length)}});
     return new Response("missing",{status:404});
   }});
-  const shell=await w.caches.open("ro-shell-test");
+  const shell=await w.caches.open("ro-shell");
   await shell.put("https://example.test/games/ro/index.html",new Response(files["index.html"],{headers:{"content-length":String(files["index.html"].length)}}));
 
   await w.context.startOfflineDownload();
@@ -171,7 +173,7 @@ test("the offline download saves every listed file into the shell or assets cach
   assert.equal(vm.runInContext("offlineState",w.context).totalFiles,4);
   assert.equal(vm.runInContext("offlineState",w.context).doneBytes,vm.runInContext("offlineState",w.context).totalBytes);
   assert.deepEqual(fetched.filter(p=>p!=="offline-files.json").sort(),["assets/bgm/title.mp3","assets/maps/a.png","splash/geffen.jpg"]);
-  const assets=await w.caches.open("ro-assets-test");
+  const assets=await w.caches.open("ro-assets");
   assert.equal(await (await assets.match("https://example.test/games/ro/assets/bgm/title.mp3")).text(),MUSIC);
   assert.equal(await (await shell.match("https://example.test/games/ro/splash/geffen.jpg")).text(),"jpeg-bytes");
 
@@ -198,20 +200,36 @@ test("offline-files.json entries include a content hash so same-size changes are
   assert.notEqual(before.files.find(e=>e[0]==="assets/a.bin")[2], after.files.find(e=>e[0]==="assets/a.bin")[2]);
 }));
 
-test("activate carries unchanged offline assets into the new versioned cache and drops the old one",async()=>{
-  const w=await worker();
-  const oldAssets=await w.caches.open("ro-assets-old");
-  await oldAssets.put("https://example.test/games/ro/assets/bgm/title.mp3",new Response(MUSIC,{headers:{"content-type":"audio/mpeg","content-length":String(MUSIC.length),"x-ro-hash":"keep-me"}}));
-  const keysBefore=await w.caches.keys();
-  assert.ok(keysBefore.includes("ro-assets-old"));
-  await w.context.migrateVersionedCaches();
-  const keysAfter=await w.caches.keys();
-  assert.equal(keysAfter.includes("ro-assets-old"),false);
-  assert.ok(keysAfter.includes("ro-assets-test"));
-  const assets=await w.caches.open("ro-assets-test");
-  const kept=await assets.match("https://example.test/games/ro/assets/bgm/title.mp3");
-  assert.equal(await kept.text(),MUSIC);
-  assert.equal(kept.headers.get("x-ro-hash"),"keep-me");
+test("offline updates write into the existing pack caches in place",async()=>{
+  const {createHash}=await import("node:crypto");
+  const digest=body=>createHash("sha256").update(body).digest("hex").slice(0,16);
+  let files={"index.html":"<html>game</html>","assets/bgm/title.mp3":MUSIC};
+  const fetched=[];
+  const w=await worker({network:async(input)=>{
+    const url=new URL(typeof input==="string"?input:input.url);
+    const path=url.pathname.replace("/games/ro/","");
+    fetched.push(path);
+    if(path==="offline-files.json"){
+      const entries=Object.entries(files).map(([name,body])=>[name,body.length,digest(body)]);
+      return new Response(JSON.stringify({files:entries,count:entries.length,bytes:entries.reduce((n,[,s])=>n+s,0),digest:"d1"}),{headers:{"content-type":"application/json"}});
+    }
+    if(path in files)return new Response(files[path],{headers:{"content-length":String(files[path].length)}});
+    return new Response("missing",{status:404});
+  }});
+  // Seed a legacy-named pack cache as if an older build had already downloaded.
+  const legacy=await w.caches.open("ro-assets-oldpack");
+  await legacy.put("https://example.test/games/ro/assets/bgm/title.mp3",new Response(MUSIC,{headers:{"content-length":String(MUSIC.length),"x-ro-hash":digest(MUSIC)}}));
+  const shell=await w.caches.open("ro-shell-oldpack");
+  await shell.put("https://example.test/games/ro/index.html",new Response(files["index.html"],{headers:{"content-length":String(files["index.html"].length),"x-ro-hash":digest(files["index.html"])}}));
+
+  await w.context.startOfflineDownload();
+  assert.equal(vm.runInContext("offlineState",w.context).state,"done");
+  // Pack names stay; we do not create a second full copy under ro-assets / ro-shell only.
+  const keys=await w.caches.keys();
+  assert.ok(keys.includes("ro-assets-oldpack"));
+  assert.ok(keys.includes("ro-shell-oldpack"));
+  // Unchanged music was not re-fetched
+  assert.equal(fetched.filter(p=>p==="assets/bgm/title.mp3").length,0);
 });
 
 test("after a content-hash change only the changed file is re-downloaded",async()=>{
@@ -247,7 +265,7 @@ test("after a content-hash change only the changed file is re-downloaded",async(
   assert.equal(vm.runInContext("offlineState",w.context).state,"done");
   // unchanged music was not re-fetched
   assert.equal(downloaded.includes("assets/bgm/title.mp3"),false);
-  const assets=await w.caches.open("ro-assets-test");
+  const assets=await w.caches.open("ro-assets");
   assert.equal(await (await assets.match("https://example.test/games/ro/assets/bgm/title.mp3")).text(),MUSIC);
   // removed map is pruned
   assert.equal(await assets.match("https://example.test/games/ro/assets/maps/a.png"),undefined);
@@ -266,6 +284,8 @@ test("character save keys in localStorage are untouched by service worker cache 
   const snapshot={...store};
   const w=await worker();
   await (await w.caches.open("ro-assets-old")).put("https://example.test/games/ro/assets/x.png",new Response("x"));
-  await w.context.migrateVersionedCaches();
+  // in-place design: no migrate; claim only
+  await vm.runInContext('self.clients.claim()', w.context);
+
   assert.deepEqual(store, snapshot);
 });

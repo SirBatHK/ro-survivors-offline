@@ -9,6 +9,41 @@ const PRECACHE = JSON.parse(atob('__PRECACHE__'));
 const SCOPE = new URL(self.registration.scope);
 const INDEX = new URL('index.html', SCOPE).href;
 
+// Offline pack lives in whichever ro-shell* / ro-assets* already hold the
+// download. Updates write into those same caches (in place) so we never copy
+// ~9,500 files into new cache names. Fresh installs use SHELL / ASSETS.
+let packShell = null;
+let packAssets = null;
+
+async function fullestCache(names, fallback) {
+  let best = fallback, bestN = -1;
+  for (const name of names) {
+    const cache = await openCache(name);
+    if (!cache) continue;
+    const n = (await cache.keys()).length;
+    if (n > bestN) { bestN = n; best = name; }
+  }
+  return best;
+}
+
+async function resolvePackCaches(force) {
+  if (!force && packShell && packAssets) return { shell: packShell, assets: packAssets };
+  const keys = await caches.keys();
+  const shells = keys.filter((k) => k === SHELL || k === 'ro-shell' || k.startsWith('ro-shell-'));
+  const assets = keys.filter((k) => k === ASSETS || k === 'ro-assets' || k.startsWith('ro-assets-'));
+  packShell = await fullestCache(shells.length ? shells : [SHELL], SHELL);
+  packAssets = await fullestCache(assets.length ? assets : [ASSETS], ASSETS);
+  return { shell: packShell, assets: packAssets };
+}
+
+async function allPackCacheNames() {
+  const keys = await caches.keys();
+  return {
+    shells: keys.filter((k) => k === SHELL || k === 'ro-shell' || k.startsWith('ro-shell-')),
+    assets: keys.filter((k) => k === ASSETS || k === 'ro-assets' || k.startsWith('ro-assets-')),
+  };
+}
+
 const TOTAL = PRECACHE.reduce((n, [, size]) => n + size, 0) || 1;
 
 // lo que lleva bajado, a las páginas abiertas (como mucho cada 100 ms): la portada enseña «Actualizando… X%» (pwa.ts)
@@ -46,41 +81,34 @@ async function precache() {
 }
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(precache());
+  // With an existing controller, stay waiting. Do not precache into new cache
+  // names (that would change files before the player taps Update) and do not
+  // skipWaiting (that would reload the page on open).
+  // Snapshot the pack's offline-files.json into ro-meta BEFORE the still-active
+  // worker overwrites it with the network list, so same-size edits stay visible.
+  e.waitUntil((async () => {
+    await snapshotBaselineIfNeeded();
+    if (self.registration.active) return;
+    await precache();
+  })());
 });
 
-// When SHELL/ASSETS version names change, copy unchanged entries from the previous
-// caches into the new ones before deleting the old caches. Without this, a one-byte
-// asset change renamed ro-assets-* and forced a full ~270 MB re-download.
-async function migrateVersionedCaches() {
-  const keep = new Set([SHELL, ASSETS, FONTS]);
-  const keys = await caches.keys();
-  const oldShell = keys.filter((k) => k.startsWith('ro-shell-') && k !== SHELL);
-  const oldAssets = keys.filter((k) => k.startsWith('ro-assets-') && k !== ASSETS);
-
-  async function carryOver(targetName, oldNames) {
-    if (!oldNames.length) return;
-    const target = await openCache(targetName);
-    if (!target) return;
-    for (const name of oldNames) {
-      const old = await openCache(name);
-      if (!old) continue;
-      for (const req of await old.keys()) {
-        const existing = await cached(target, req, { ignoreSearch: true, ignoreVary: true });
-        if (existing) continue;
-        const res = await cached(old, req);
-        if (res && res.status === 200) await target.put(req, res).catch(() => {});
-      }
-    }
-  }
-
-  await carryOver(SHELL, oldShell);
-  await carryOver(ASSETS, oldAssets);
-  await Promise.all(keys.filter((k) => k.startsWith('ro-') && !keep.has(k)).map((k) => caches.delete(k)));
-}
-
+// Never bulk-migrate caches on activate: copying ~9,500 files exceeds Chrome's
+// extendable-event budget, doubles storage, and leaves half-moved packs.
+// Differential offline-start updates the existing pack caches in place instead.
 self.addEventListener('activate', (e) => {
-  e.waitUntil(migrateVersionedCaches().then(() => self.clients.claim()));
+  e.waitUntil((async () => {
+    // Drop empty ghost shell/asset caches created by a mistaken open() on the
+    // new template names. Never delete a cache that still holds entries.
+    try {
+      for (const k of await caches.keys()) {
+        if (!(k.startsWith('ro-shell') || k.startsWith('ro-assets'))) continue;
+        const n = (await (await caches.open(k)).keys()).length;
+        if (n === 0) await caches.delete(k);
+      }
+    } catch {}
+    await self.clients.claim();
+  })());
 });
 
 // precarga desde la plaza (prefetch.ts): la página manda los archivos de los mapas de sus stages y aquí se bajan y
@@ -89,7 +117,8 @@ self.addEventListener('activate', (e) => {
 let warmGen = 0;
 let warmAbort = null;
 async function warm(gen, urls) {
-  const cache = await openCache(ASSETS);
+  const pack = await resolvePackCaches();
+  const cache = await openCache(pack.assets);
   if (!cache) return;
   const abort = (warmAbort = new AbortController());
   for (const u of urls) {
@@ -123,7 +152,10 @@ const relativePath = (href) => {
   const url = new URL(href);
   return url.pathname.startsWith(SCOPE.pathname) ? decodeURIComponent(url.pathname.slice(SCOPE.pathname.length)) : null;
 };
-const cacheForPath = (path) => (path.startsWith('assets/') ? ASSETS : SHELL);
+async function cacheForPath(path) {
+  const pack = await resolvePackCaches();
+  return path.startsWith('assets/') ? pack.assets : pack.shell;
+}
 
 function safeListPath(path) {
   return typeof path === 'string' && path.length > 0 && !path.startsWith('/') && !/^[a-z]+:/i.test(path)
@@ -132,31 +164,118 @@ function safeListPath(path) {
 
 // la lista, de la red (y se guarda); sin red, la última guardada
 let offlineListCache = null;
+let offlineListDigest = null;
+let offlinePrevHashes = null; // path → hash from the previously stored offline-files.json
+let offlinePrevHashesOverride = null; // from page offline-start
+const META = 'ro-meta';
+const BASELINE = 'offline-files.baseline.json';
+async function readBaselineList() {
+  const cache = await openCache(META);
+  if (!cache) return null;
+  const hit = await cached(cache, scopeUrl(BASELINE), { ignoreSearch: true, ignoreVary: true });
+  if (!hit) return null;
+  return hit.json().catch(() => null);
+}
+async function writeBaselineList(data) {
+  if (!data || !Array.isArray(data.files)) return;
+  const cache = await openCache(META);
+  if (!cache) return;
+  const body = JSON.stringify(data);
+  const headers = new Headers({ 'content-type': 'application/json', 'content-length': String(body.length) });
+  await cache.put(scopeUrl(BASELINE), new Response(body, { status: 200, headers })).catch(() => {});
+}
+async function snapshotBaselineIfNeeded() {
+  const existing = await readBaselineList();
+  if (existing && Array.isArray(existing.files) && existing.files.length) return;
+  const stored = await readStoredOfflineList();
+  if (stored) await writeBaselineList(stored);
+}
+async function readStoredOfflineList() {
+  const url = scopeUrl(OFFLINE_LIST);
+  const pack = await resolvePackCaches();
+  const names = (await allPackCacheNames()).shells;
+  for (const name of [...new Set([pack.shell, ...names])]) {
+    const hit = await cached(await openCache(name), url, { ignoreSearch: true, ignoreVary: true });
+    if (!hit) continue;
+    const data = await hit.json().catch(() => null);
+    if (data && Array.isArray(data.files)) return data;
+  }
+  return null;
+}
+function parseOfflineFiles(data) {
+  return data.files
+    .filter((entry) => Array.isArray(entry) && safeListPath(entry[0]) && Number.isFinite(entry[1]) && entry[1] >= 0)
+    .map((entry) => [entry[0], entry[1], typeof entry[2] === 'string' && entry[2] ? entry[2] : null]);
+}
+let offlineListRaw = null; // last network (or stored) JSON, committed to cache only after a successful update
 async function offlineList() {
   const url = scopeUrl(OFFLINE_LIST);
+  const stored = await readStoredOfflineList();
+  const prevHashes = new Map();
+  if (stored) {
+    for (const entry of stored.files) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[2] === 'string' && entry[2]) {
+        prevHashes.set(entry[0], entry[2]);
+      }
+    }
+  }
+  if (!(offlinePrevHashesOverride && offlinePrevHashesOverride.size)) {
+    const baseline = await readBaselineList();
+    if (baseline && Array.isArray(baseline.files)) {
+      for (const entry of baseline.files) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[2] === 'string' && entry[2]) {
+          prevHashes.set(entry[0], entry[2]);
+        }
+      }
+    }
+  }
+  offlinePrevHashes = (offlinePrevHashesOverride && offlinePrevHashesOverride.size)
+    ? offlinePrevHashesOverride
+    : prevHashes;
   let data = null;
   try {
     const res = await fetch(url, { cache: 'no-store' });
-    if (res.ok) {
-      const copy = res.clone();
-      data = await res.json();
-      store(await openCache(SHELL), url, copy);
-    }
+    if (res.ok) data = await res.json();
   } catch {
     // sin red
   }
-  if (!data) {
-    const hit = await cached(await openCache(SHELL), url, { ignoreSearch: true, ignoreVary: true });
-    if (hit) data = await hit.json().catch(() => null);
-  }
+  if (!data) data = stored;
   if (!data || !Array.isArray(data.files)) {
     if (offlineListCache) return offlineListCache;
     throw new Error('list');
   }
-  offlineListCache = data.files
-    .filter((entry) => Array.isArray(entry) && safeListPath(entry[0]) && Number.isFinite(entry[1]) && entry[1] >= 0)
-    .map((entry) => [entry[0], entry[1], typeof entry[2] === 'string' && entry[2] ? entry[2] : null]);
+  offlineListRaw = data;
+  offlineListDigest = typeof data.digest === 'string' ? data.digest : null;
+  offlineListCache = parseOfflineFiles(data);
   return offlineListCache;
+}
+
+async function commitOfflineList() {
+  if (!offlineListRaw) return;
+  const pack = await resolvePackCaches();
+  const url = scopeUrl(OFFLINE_LIST);
+  const body = JSON.stringify(offlineListRaw);
+  const headers = new Headers({ 'content-type': 'application/json', 'content-length': String(body.length) });
+  if (offlineListDigest) headers.set(HASH_HEADER, offlineListDigest);
+  await openCache(pack.shell).then((c) => c && c.put(url, new Response(body, { status: 200, headers }))).catch(() => {});
+  await writeBaselineList(offlineListRaw);
+  offlinePrevHashesOverride = null;
+}
+
+// Prefer published-list hash changes (catches same-size edits) over size-only cache matches.
+function needsOfflineFetch(entries, path, size, hash) {
+  // If the pack already holds the published content hash, we are done — even
+  // when the previous offline-files.json listed a different hash (that is how
+  // we detect same-size edits before the download; afterwards the cache wins).
+  if (hash) {
+    const hit = entries.get(path);
+    if (hit && hit.hash && hit.hash === hash) return false;
+  }
+  if (!isCachedEntry(entries, path, size, hash)) return true;
+  if (!hash || !offlinePrevHashes) return false;
+  const prev = offlinePrevHashes.get(path);
+  if (!prev) return false;
+  return prev !== hash;
 }
 
 function headerSize(res) {
@@ -169,7 +288,9 @@ const HASH_HEADER = 'x-ro-hash';
 // lo guardado en SHELL y ASSETS, por ruta relativa: { size, hash } (hash null si la respuesta no lo tiene)
 async function cachedEntries() {
   const entries = new Map();
-  for (const name of [SHELL, ASSETS]) {
+  const { shells, assets } = await allPackCacheNames();
+  const names = [...new Set([...shells, ...assets, SHELL, ASSETS])];
+  for (const name of names) {
     const cache = await openCache(name);
     if (!cache) continue;
     for (const req of await cache.keys()) {
@@ -181,7 +302,10 @@ async function cachedEntries() {
       if (size === null) size = (await res.clone().blob()).size;
       const hash = res.headers.get(HASH_HEADER);
       const previous = entries.get(path);
-      if (previous === undefined || size > previous.size) entries.set(path, { size, hash: hash || null });
+      // Prefer an entry that already carries a content hash (newer writes).
+      if (previous === undefined) entries.set(path, { size, hash: hash || null });
+      else if (!previous.hash && hash) entries.set(path, { size, hash });
+      else if (previous.hash && hash && previous.hash !== hash && size >= previous.size) entries.set(path, { size, hash });
     }
   }
   return entries;
@@ -193,6 +317,8 @@ const isCachedEntry = (entries, path, size, hash) => {
   if (!hit) return false;
   if (hash) {
     if (hit.hash) return hit.hash === hash;
+    // Legacy pack entries often lack x-ro-hash; size is a soft match only.
+    // Same-size content edits are caught via previous offline-files.json hashes.
     return hit.size === size;
   }
   return hit.size === size;
@@ -202,7 +328,7 @@ function offlineSummary(files, entries) {
   let doneBytes = 0, doneFiles = 0, totalBytes = 0;
   for (const [path, size, hash] of files) {
     totalBytes += size;
-    if (isCachedEntry(entries, path, size, hash)) {
+    if (!needsOfflineFetch(entries, path, size, hash)) {
       doneFiles++;
       doneBytes += size;
     }
@@ -213,13 +339,13 @@ function offlineSummary(files, entries) {
 // Drop cached paths that are no longer published (keeps storage tidy after removals).
 async function pruneRemovedOfflineFiles(files) {
   const keep = new Set(files.map(([path]) => path));
-  for (const name of [SHELL, ASSETS]) {
+  const { shells, assets } = await allPackCacheNames();
+  for (const name of [...new Set([...shells, ...assets])]) {
     const cache = await openCache(name);
     if (!cache) continue;
     for (const req of await cache.keys()) {
       const path = relativePath(req.url);
       if (path === null || keep.has(path)) continue;
-      // Keep the shell precache navigation document and anything outside the offline list's care.
       if (path === 'index.html' || path === OFFLINE_LIST) continue;
       await cache.delete(req).catch(() => {});
     }
@@ -243,14 +369,19 @@ async function refreshOfflineStatus() {
   if (offlineJob) return offlineState;
   try {
     const files = await offlineList();
-    await pruneRemovedOfflineFiles(files);
     const summary = offlineSummary(files, await cachedEntries());
     const complete = summary.totalFiles > 0 && summary.doneFiles === summary.totalFiles;
     let state = 'idle';
     if (complete) state = 'done';
     else if (summary.doneFiles > 0 && summary.doneFiles < summary.totalFiles) state = 'update';
     else if (offlineState.state === 'cancelled' || offlineState.state === 'error') state = offlineState.state;
-    offlineState = { ...offlineState, ...summary, state, error: state === 'error' ? offlineState.error : null };
+    offlineState = {
+      ...offlineState,
+      ...summary,
+      state,
+      digest: offlineListDigest,
+      error: state === 'error' ? offlineState.error : null,
+    };
   } catch {
     offlineState = { ...offlineState, state: 'error', error: 'list' };
   }
@@ -261,7 +392,7 @@ const isQuotaError = (err) => !!err && (err.name === 'QuotaExceededError' || err
 
 async function downloadOne(job, path, size, hash) {
   const url = scopeUrl(path);
-  const cache = await openCache(cacheForPath(path));
+  const cache = await openCache(await cacheForPath(path));
   if (!cache) throw new Error('cache');
   let net = url;
   if (path.startsWith('assets/')) {
@@ -279,6 +410,10 @@ async function downloadOne(job, path, size, hash) {
       // se cuenta mientras llega (leyendo una copia) y se guarda entero, con su largo y hash para reconocerlo luego
       const headers = new Headers(res.headers);
       if (hash) headers.set(HASH_HEADER, hash);
+      // Cached Response bodies are uncompressed; a leftover Content-Encoding
+      // would make Chrome reject the put or mis-serve the entry.
+      headers.delete('content-encoding');
+      headers.delete('Content-Encoding');
       let body = res.body;
       if (body && typeof body.tee === 'function') {
         const [counted, kept] = body.tee();
@@ -325,12 +460,14 @@ async function downloadOne(job, path, size, hash) {
 
 async function runOfflineDownload(job) {
   try {
+    packShell = packAssets = null; // re-resolve so we write into the existing pack
+    await resolvePackCaches(true);
     const files = await offlineList();
     await pruneRemovedOfflineFiles(files);
     const entries = await cachedEntries();
-    offlineState = { state: 'running', ...offlineSummary(files, entries), failed: 0, error: null };
+    offlineState = { state: 'running', ...offlineSummary(files, entries), digest: offlineListDigest, failed: 0, error: null };
     reportOffline(true);
-    const pending = files.filter(([path, size, hash]) => !isCachedEntry(entries, path, size, hash));
+    const pending = files.filter(([path, size, hash]) => needsOfflineFetch(entries, path, size, hash));
     let next = 0;
     const worker = async () => {
       for (;;) {
@@ -362,7 +499,8 @@ async function runOfflineDownload(job) {
     if (job.cancelled) state = 'cancelled';
     else if (job.error === 'quota') { state = 'error'; error = 'quota'; }
     else if (summary.doneFiles < summary.totalFiles) { state = 'error'; error = 'network'; }
-    offlineState = { state, ...summary, failed: job.failed, error };
+    offlineState = { state, ...summary, digest: offlineListDigest, failed: job.failed, error };
+    if (state === 'done') await commitOfflineList();
   } catch {
     offlineState = { ...offlineState, state: 'error', error: 'list' };
   } finally {
@@ -418,7 +556,8 @@ function parseRange(header, size) {
 async function cachedAnywhere(req) {
   const url = new URL(req.url);
   url.search = '';
-  for (const name of [ASSETS, SHELL]) {
+  const { shells, assets } = await allPackCacheNames();
+  for (const name of [...assets, ...shells, ASSETS, SHELL]) {
     const cache = await openCache(name);
     const hit = await cached(cache, url.href, { ignoreSearch: true, ignoreVary: true });
     if (hit && hit.status === 200) return hit;
@@ -454,19 +593,23 @@ async function rangeFromCache(req) {
 // la página manda 'skip-waiting' cuando el jugador acepta la versión nueva
 self.addEventListener('message', (e) => {
   const d = e.data;
-  if (d === 'skip-waiting') self.skipWaiting();
+  if (d === 'skip-waiting' || (d && d.t === 'skip-waiting')) self.skipWaiting();
   else if (d && d.t === 'release?') e.ports[0]?.postMessage({ t: 'release', release: RELEASE });
   else if (d && (d.t === 'offline-start' || d.t === 'offline-cancel' || d.t === 'offline-status?')) {
     const reply = async () => {
-      let running = null;
-      if (d.t === 'offline-start') running = startOfflineDownload();
+      if (d.t === 'offline-start') {
+        if (d.prevHashes && typeof d.prevHashes === 'object') {
+          offlinePrevHashesOverride = new Map(Object.entries(d.prevHashes).filter(([, h]) => typeof h === 'string' && h));
+        }
+        startOfflineDownload();
+      }
       if (d.t === 'offline-cancel') cancelOfflineDownload();
-      if (!offlineJob) await refreshOfflineStatus();
+      // Reply immediately. Do not await the whole download inside waitUntil —
+      // Chrome kills long extendable events (~5 min) and that aborted mid-sync.
+      if (!offlineJob || d.t === 'offline-status?') await refreshOfflineStatus();
       const message = { t: 'offline-status', ...offlineStateForPage() };
       if (e.ports && e.ports[0]) e.ports[0].postMessage(message);
       else e.source?.postMessage(message);
-      // mantiene vivo el worker mientras dura la descarga (hasta que el navegador lo pare)
-      if (running) await running;
     };
     e.waitUntil(reply());
   }
@@ -485,12 +628,29 @@ self.addEventListener('message', (e) => {
 // la caché puede fallar (borrados los datos del sitio con el worker aún vivo, almacenamiento lleno o bloqueado): entonces
 // se va a la red como sin worker, en vez de dejar la página sin sus archivos
 const openCache = (name) => caches.open(name).catch(() => null);
+// Match/read must not create empty ro-shell-*/ro-assets-* for the new template
+// names — that left ghost caches (0–1 entries) beside the real pack.
+const openExistingCache = async (name) => {
+  if (!name) return null;
+  try {
+    if (!(await caches.has(name))) return null;
+  } catch { return null; }
+  return openCache(name);
+};
 const cached = (cache, req, opts) => (cache ? cache.match(req, opts).catch(() => undefined) : undefined);
 const store = (cache, req, res) => void cache?.put(req, res).catch(() => {});
 
+async function matchInCaches(req, names, opts) {
+  for (const name of names) {
+    const hit = await cached(await openExistingCache(name), req, opts);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 async function cacheFirst(req, cacheName, version) {
-  const cache = await openCache(cacheName);
-  const hit = await cached(cache, req, { ignoreVary: true });
+  const { assets } = await allPackCacheNames();
+  const hit = await matchInCaches(req, [...assets, cacheName], { ignoreVary: true });
   if (hit) return hit;
   let net = req;
   if (version) {
@@ -499,14 +659,19 @@ async function cacheFirst(req, cacheName, version) {
     net = u.href;
   }
   const res = await fetch(net);
-  if (res.ok && res.status === 200) store(cache, req, res.clone());
+  if (res.ok && res.status === 200) {
+    const pack = await resolvePackCaches();
+    // Always write into the existing pack cache, never a fresh empty template name.
+    store(await openCache(pack.assets), req, res.clone());
+  }
   return res;
 }
 
 // el índice de los assets va siempre a la red (la caché solo sin conexión): si se pidió mientras se subía un
 // despliegue y se guardó uno viejo, con cacheFirst se quedaría atascado y el código nuevo no encontraría lo nuevo
 async function networkFirst(req, cacheName) {
-  const cache = await openCache(cacheName);
+  const pack = await resolvePackCaches();
+  const cache = await openCache(cacheName === ASSETS ? pack.assets : cacheName === SHELL ? pack.shell : cacheName);
   try {
     const res = await fetch(req, { cache: 'no-store' });
     if (res.ok && res.status === 200) store(cache, req, res.clone());
@@ -547,7 +712,11 @@ self.addEventListener('fetch', (e) => {
 
   // solo la portada es el juego; otras páginas (legal.html) van a la red como cualquier web
   if (req.mode === 'navigate' && (url.pathname === SCOPE.pathname || url.pathname === SCOPE.pathname + 'index.html')) {
-    e.respondWith(caches.match(INDEX, { cacheName: SHELL, ignoreVary: true }).catch(() => undefined).then((r) => r || fetch(req)));
+    e.respondWith((async () => {
+      const { shells } = await allPackCacheNames();
+      const hit = await matchInCaches(INDEX, [...shells, SHELL], { ignoreVary: true });
+      return hit || fetch(req);
+    })());
     return;
   }
   if (url.pathname === SCOPE.pathname + 'assets/manifest.json') {
@@ -558,5 +727,9 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(cacheFirst(req, ASSETS, ASSETS));
     return;
   }
-  e.respondWith(caches.match(req, { cacheName: SHELL, ignoreSearch: true, ignoreVary: true }).catch(() => undefined).then((r) => r || fetch(req)));
+  e.respondWith((async () => {
+    const { shells } = await allPackCacheNames();
+    const hit = await matchInCaches(req, [...shells, SHELL], { ignoreSearch: true, ignoreVary: true });
+    return hit || fetch(req);
+  })());
 });

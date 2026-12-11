@@ -115,7 +115,20 @@ def offline_files(root):
 def offline_manifest(root):
     """JSON for offline-files.json: the files to keep for offline play, with sizes and content hashes."""
     files = offline_files(root)
-    manifest = {"files": files, "count": len(files), "bytes": sum(size for _, size, *_ in files)}
+    digest = hashlib.sha256()
+    for path, size, body_hash in files:
+        digest.update(path.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(str(size).encode("ascii"))
+        digest.update(b"\x00")
+        digest.update((body_hash or "").encode("ascii"))
+        digest.update(b"\n")
+    manifest = {
+        "files": files,
+        "count": len(files),
+        "bytes": sum(size for _, size, *_ in files),
+        "digest": digest.hexdigest()[:16],
+    }
     return json.dumps(manifest, separators=(",", ":"), ensure_ascii=False) + "\n"
 
 

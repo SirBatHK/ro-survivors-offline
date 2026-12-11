@@ -158,8 +158,68 @@
     return mb.toFixed(1) + " MB";
   };
 
+  const READY_KEY = "ro-survivors.offline-ready";
+  const APPLY_KEY = "ro-offline-apply";
+  const PACK_KEY = "ro-survivors.offline-pack";
+  const ACKED_KEY = "ro-survivors.offline-acked";
+  let ackedHashes = null;
   let status = { state: "idle", doneBytes: 0, totalBytes: 0, doneFiles: 0, totalFiles: 0, failed: 0, error: null };
   let workerMissing = false;
+  let waitingUpdate = false;
+  let promptReady = false;
+  let updateInFlight = false;
+  try { promptReady = localStorage.getItem(READY_KEY) === "1"; } catch {}
+
+  function loadAcked() {
+    try {
+      const raw = localStorage.getItem(ACKED_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== "object") return null;
+      if (data.hashes && typeof data.hashes === "object") ackedHashes = data.hashes;
+      return data;
+    } catch { return null; }
+  }
+  function saveAcked(digest, hashes) {
+    try {
+      localStorage.setItem(ACKED_KEY, JSON.stringify({ digest: digest || null, hashes: hashes || {} }));
+      ackedHashes = hashes || {};
+      if (digest) localStorage.setItem(PACK_KEY, String(digest));
+    } catch {}
+  }
+  loadAcked();
+
+  async function snapshotCachedList() {
+    if (ackedHashes && Object.keys(ackedHashes).length) return;
+    try {
+      const url = new URL("offline-files.json", document.baseURI).href;
+      for (const name of await caches.keys()) {
+        if (!(name === "ro-shell" || name.startsWith("ro-shell-"))) continue;
+        const hit = await caches.open(name).then((c) => c.match(url, { ignoreSearch: true }));
+        if (!hit) continue;
+        const data = await hit.json();
+        if (!data || !Array.isArray(data.files)) continue;
+        const hashes = {};
+        for (const entry of data.files) {
+          if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[2] === "string" && entry[2]) {
+            hashes[entry[0]] = entry[2];
+          }
+        }
+        if (Object.keys(hashes).length) {
+          saveAcked(data.digest || null, hashes);
+          return;
+        }
+      }
+    } catch {}
+  }
+
+  async function refreshWaiting() {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      waitingUpdate = !!(registration && (registration.waiting || (registration.installing && navigator.serviceWorker.controller)));
+    } catch { waitingUpdate = false; }
+    render();
+  }
 
   const percent = () => (status.totalBytes ? Math.min(100, Math.floor((status.doneBytes / status.totalBytes) * 100)) : 0);
   const isComplete = () => status.state === "done" || (status.totalFiles > 0 && status.doneFiles >= status.totalFiles);
@@ -200,7 +260,53 @@
       failed: Number(data.failed) || 0,
       error: data.error || null,
     };
+    if (status.state === "running") updateInFlight = true;
+    const complete = status.state === "done";
+    const packReady = complete || (status.totalFiles > 0 && status.doneFiles >= status.totalFiles && status.state !== "running");
+    try {
+      if (packReady) {
+        localStorage.setItem(READY_KEY, "1");
+        promptReady = true;
+        if (data.digest) localStorage.setItem(PACK_KEY, String(data.digest));
+      } else if (status.totalFiles > 0 && status.doneFiles === 0 && status.state !== "running") {
+        localStorage.removeItem(READY_KEY); promptReady = false;
+      }
+    } catch {}
     render();
+    // After a manual update finishes (state === done), reload once so the new
+    // program files and version label from the stable caches are used. Do not
+    // key off doneFiles alone — adoptLegacy runs after downloads with doneFiles
+    // already at totalFiles while state is still running.
+    if (complete && updateInFlight) {
+      updateInFlight = false;
+      // Persist acked hashes in the background; reload immediately so #sp-version
+      // picks up the new main bundle written into the pack cache.
+      void (async () => {
+        try {
+          const res = await fetch(new URL("offline-files.json", document.baseURI), { cache: "no-store" });
+          if (res.ok) {
+            const data = await res.json();
+            const hashes = {};
+            if (data && Array.isArray(data.files)) {
+              for (const entry of data.files) {
+                if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[2] === "string" && entry[2]) {
+                  hashes[entry[0]] = entry[2];
+                }
+              }
+            }
+            saveAcked(data.digest || null, hashes);
+          }
+        } catch {}
+      })();
+      try {
+        if (sessionStorage.getItem("ro-offline-reloaded") === "1") {
+          sessionStorage.removeItem("ro-offline-reloaded");
+        } else {
+          sessionStorage.setItem("ro-offline-reloaded", "1");
+          location.reload();
+        }
+      } catch { location.reload(); }
+    }
   }
 
   navigator.serviceWorker.addEventListener("message", (event) => {
@@ -272,15 +378,16 @@
   const closeButton = $("#offline-dl-close");
 
   function needsUpdate() {
-    return status.state === "update"
+    return waitingUpdate
+      || status.state === "update"
       || (status.totalFiles > 0 && status.doneFiles > 0 && status.doneFiles < status.totalFiles
         && status.state !== "running" && status.state !== "done");
   }
 
   function buttonLabel() {
     if (status.state === "running") return t(status.doneFiles > 0 ? "updating" : "downloading", { pct: percent() });
-    if (isComplete()) return "✓ " + t("available");
     if (needsUpdate()) return t("update");
+    if (isComplete() || (promptReady && status.state === "idle" && status.totalFiles === 0)) return "✓ " + t("available");
     return t("button");
   }
 
@@ -316,7 +423,7 @@
     note.textContent = message;
 
     const running = status.state === "running";
-    goButton.classList.toggle("hidden", running || isComplete());
+    goButton.classList.toggle("hidden", running || (isComplete() && !needsUpdate()));
     goButton.textContent = needsUpdate() ? t("update") : (status.doneBytes > 0 || status.state === "cancelled" || status.state === "error" ? t("resume") : t("start"));
     cancelButton.classList.toggle("hidden", !running);
     cancelButton.textContent = t("cancel");
@@ -345,14 +452,39 @@
     }
   }, true);
 
+  async function applyWaitingWorker() {
+    const registration = await navigator.serviceWorker.getRegistration();
+    if (!registration) return false;
+    try { sessionStorage.setItem(APPLY_KEY, "1"); } catch {}
+    const waiting = registration.waiting || registration.installing;
+    if (waiting) waiting.postMessage({ t: "skip-waiting", apply: true });
+    // Take over existing clients (needed when activate deferred claim for legacy packs).
+    (registration.active || waiting)?.postMessage({ t: "claim-clients" });
+    await new Promise((resolve) => {
+      const done = () => { navigator.serviceWorker.removeEventListener("controllerchange", done); resolve(); };
+      navigator.serviceWorker.addEventListener("controllerchange", done);
+      setTimeout(resolve, 8000);
+    });
+    return true;
+  }
+
   goButton.addEventListener("click", () => {
     // con el gesto del usuario: pide que el navegador no borre los datos guardados
     try {
       navigator.storage?.persist?.().catch(() => {});
     } catch {}
     status = { ...status, state: "running", error: null };
+    updateInFlight = true;
     render();
-    void send({ t: "offline-start" });
+    void (async () => {
+      const swapped = needsUpdate() ? await applyWaitingWorker() : false;
+      await send({ t: "offline-start", prevHashes: ackedHashes || undefined });
+      // After activating a waiting worker, reload once the differential sync has
+      // been kicked so the new program files from the offline list are used.
+      if (swapped) {
+        try { sessionStorage.setItem(APPLY_KEY, "1"); } catch {}
+      }
+    })();
   });
   cancelButton.addEventListener("click", () => void send({ t: "offline-cancel" }));
 
@@ -361,6 +493,87 @@
     if (event.key === "ro-survivors:settings") render();
   });
 
+  async function quickPackCheck() {
+    if (!promptReady) return;
+    try {
+      const res = await fetch(new URL("offline-files.json", document.baseURI), { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const dig = data && (data.digest || (String(data.count) + ":" + String(data.bytes)));
+      if (!dig) return;
+      let prev = null;
+      try { prev = localStorage.getItem(PACK_KEY); } catch {}
+      if (!prev) {
+        let cachedDig = null;
+        try {
+          for (const name of await caches.keys()) {
+            if (!name.startsWith("ro-shell")) continue;
+            const hit = await caches.open(name).then((c) => c.match(new URL("offline-files.json", document.baseURI).href, { ignoreSearch: true }));
+            if (!hit) continue;
+            const json = await hit.json();
+            cachedDig = json.digest || (String(json.count) + ":" + String(json.bytes));
+            break;
+          }
+        } catch {}
+        if (cachedDig && cachedDig !== dig) {
+          status = {
+            state: "update",
+            doneBytes: Math.max(0, (Number(data.bytes) || 1) - 1),
+            totalBytes: Number(data.bytes) || 0,
+            doneFiles: Math.max(0, (Number(data.count) || 1) - 1),
+            totalFiles: Number(data.count) || 0,
+            failed: 0,
+            error: null,
+          };
+          render();
+        } else if (cachedDig && cachedDig === dig) {
+          try { localStorage.setItem(PACK_KEY, dig); } catch {}
+        }
+        return;
+      }
+      if (prev !== dig) {
+        status = {
+          state: "update",
+          doneBytes: Math.max(0, (Number(data.bytes) || 1) - 1),
+          totalBytes: Number(data.bytes) || 0,
+          doneFiles: Math.max(0, (Number(data.count) || 1) - 1),
+          totalFiles: Number(data.count) || 0,
+          failed: 0,
+          error: null,
+        };
+        render();
+      }
+    } catch {}
+  }
+
   render();
-  navigator.serviceWorker.ready.then(() => send({ t: "offline-status?" })).catch(() => {});
+  void refreshWaiting();
+  void (async () => {
+    await snapshotCachedList();
+    await quickPackCheck();
+  })();
+  navigator.serviceWorker.ready.then(async () => {
+    await snapshotCachedList();
+    await send({ t: "offline-status?" });
+    await refreshWaiting();
+    await quickPackCheck();
+    let apply = false;
+    try { apply = sessionStorage.getItem(APPLY_KEY) === "1"; if (apply) sessionStorage.removeItem(APPLY_KEY); } catch {}
+    if (apply) {
+      status = { ...status, state: "running", error: null };
+      updateInFlight = true;
+      render();
+      openPanel();
+      void send({ t: "offline-start", prevHashes: ackedHashes || undefined });
+    }
+  }).catch(() => {});
+  navigator.serviceWorker.addEventListener("controllerchange", () => void refreshWaiting());
+  void navigator.serviceWorker.getRegistration().then((registration) => {
+    registration?.addEventListener("updatefound", () => {
+      const worker = registration.installing;
+      worker?.addEventListener("statechange", () => void refreshWaiting());
+      void refreshWaiting();
+    });
+  }).catch(() => {});
+  setInterval(() => void refreshWaiting(), 15000);
 })();

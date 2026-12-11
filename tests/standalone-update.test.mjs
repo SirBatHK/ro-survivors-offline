@@ -61,7 +61,7 @@ test("a battle or another dialog postpones the notice; the title screen can acti
   assert.equal(f.notices.length, 1);
   const title = fixture("title");
   title.context.__pwa.notify(title.worker);
-  assert.deepEqual(title.messages, ["skip-waiting"]);
+  assert.equal(JSON.stringify(title.messages), JSON.stringify([{t:"skip-waiting",apply:true}]));
   assert.equal(title.notices.length, 0);
 });
 
@@ -131,7 +131,7 @@ test("a waiting update reloads the consenting town only after activation", async
   f.context.__pwa.notify(f.worker);
   await settle();
   f.notices[0][2][1].run();
-  assert.deepEqual(f.messages, ["skip-waiting"]);
+  assert.equal(JSON.stringify(f.messages), JSON.stringify([{t:"skip-waiting",apply:true}]));
   assert.equal(f.reloads.length, 0);
   f.worker.state = "activated";
   f.context.navigator.serviceWorker.controller = f.worker;
@@ -163,7 +163,7 @@ test("a deploy that keeps the release.json version waits silently in town", asyn
   assert.deepEqual(f.messages, [], "the running game keeps its code");
   f.context.ce = null;
   assert.equal(f.context.__pwa.activate(), true, "the title screen still applies the waiting fix");
-  assert.deepEqual(f.messages, ["skip-waiting"]);
+  assert.equal(JSON.stringify(f.messages), JSON.stringify([{t:"skip-waiting",apply:true}]));
 });
 
 test("the release the page started with decides, even after another tab activates a newer worker", async () => {
